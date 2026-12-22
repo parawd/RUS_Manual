@@ -1,4 +1,4 @@
-"""读取 TMC 的四种预提取特征数据集，供训练脚本和模型使用。
+"""读取预提取特征数据集，供训练脚本和模型使用。
 
 load_dataset() 返回训练、验证、测试集及模型所需的特征维度和类别数。
 每个样本为 ((x1, x2, ...), y)，不同视图按同一行号对应同一个样本。
@@ -20,6 +20,7 @@ _FILENAMES = {
     "caltech101": ("Caltech101.mat", "caltech101.mat"),
     "scene15": ("Scene15.mat", "scene15.mat", "Scene-15.mat", "15Scene.mat", "scene15_mtv.mat"),
     "cub": ("CUB.mat", "cub.mat", "cub_googlenet_doc2vec_c10.mat"),
+    "pie": ("PIE.mat", "pie.mat"),
     "mosi": ("aligned_50_pooled.pkl", "mosi_aligned_50.pkl", "aligned_50.pkl", "mosi.pkl"),
 }
 DATASETS = tuple(_FILENAMES)
@@ -102,6 +103,7 @@ def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> 
         "caltech101": ("caltech101", "Caltech101"),
         "scene15": ("scene15", "Scene15", "Scene-15"),
         "cub": ("cub", "CUB", "Cub"),
+        "pie": ("pie", "PIE", "Pie"),
         "mosi": ("mosi", "MOSI", "mosi_aligned_50"),
     }
     for filename in _FILENAMES[name]:
@@ -385,7 +387,7 @@ def load_dataset(
     sentiment_offset: float = 0.0,
     trust_pickle: bool = False,
 ) -> DatasetBundle:
-    """加载四个数据集之一。
+    """加载一个支持的数据集。
 
     MAT 默认读取全部视图，可通过 modalities=("view1", "view2") 指定。
     无预设划分时按类别划分，比例按总样本数计算。MAT 已有独立测试集时，
@@ -416,8 +418,7 @@ def load_dataset(
     return DatasetBundle(splits["train"], splits["val"], splits["test"], names, classes, source)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="检查数据读取、划分和特征维度。")
+def add_dataset_arguments(parser) -> None:
     parser.add_argument("--dataset", required=True, choices=DATASETS)
     parser.add_argument("--data", dest="path", type=Path)
     parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parent / "datasets")
@@ -432,6 +433,11 @@ def main() -> None:
     parser.add_argument("--zero-policy", choices=("drop", "nonnegative"), default="drop")
     parser.add_argument("--sentiment-offset", type=float, default=0.0)
     parser.add_argument("--trust-pickle", action="store_true")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="检查数据读取、划分和特征维度。")
+    add_dataset_arguments(parser)
     options = vars(parser.parse_args())
     dataset = load_dataset(options.pop("dataset"), **options)
 

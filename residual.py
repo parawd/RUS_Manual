@@ -5,7 +5,15 @@ from torch.utils.data import DataLoader
 
 @torch.no_grad()
 def fit_residual_head(model, train_split, batch_size, device, seed, passes=4, ridge=0.01):
-    """冻结网络并累计中心化岭回归所需的统计量，避免保存全量隐特征。"""
+    """拟合并替换联合训练模型的线性残差头。"""
+    weight, bias = residual_coefficients(model, train_split, batch_size, device, seed, passes, ridge)
+    model.synergy_projection.weight.copy_(weight)
+    model.synergy_projection.bias.copy_(bias)
+
+
+@torch.no_grad()
+def residual_coefficients(model, train_split, batch_size, device, seed, passes=4, ridge=0.01):
+    """累计中心化岭回归的统计量，返回线性头系数而不修改网络权重。"""
     model.eval()
     layer = model.synergy_projection
     d = layer.in_features
@@ -30,5 +38,4 @@ def fit_residual_head(model, train_split, batch_size, device, seed, passes=4, ri
     coeff = torch.linalg.solve(gram, cross)
     if not torch.isfinite(coeff).all():
         raise FloatingPointError("残差头系数非有限，请查看输入特征或增大 ridge")
-    layer.weight.copy_(coeff[:-1].T)
-    layer.bias.copy_(coeff[-1])
+    return coeff[:-1].T.contiguous(), coeff[-1].clone()

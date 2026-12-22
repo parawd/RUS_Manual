@@ -32,7 +32,7 @@ def parse_args():
     parser.add_argument("--fusion-mode", choices=("decision", "weighted_concat"), default="decision")
     parser.add_argument("--hidden-dims", type=int, nargs="*", default=(1024, 1024))
     parser.add_argument("--latent-dim", type=int, default=1024)
-    parser.add_argument("--projection-dim", type=int, default=128)
+    parser.add_argument("--projection-dim", type=int, default=1024)
     parser.add_argument("--attention-heads", type=int, default=1)
     parser.add_argument("--classifier-hidden-dim", type=int, default=256)
     parser.add_argument("--concat-uniform-mix", type=float, default=0.0)
@@ -68,6 +68,28 @@ def parse_args():
     return args
 
 
+def ru_regularizers(model, ib_outputs, projected, fusion, labels, args):
+    losses = []
+    if args.lambda_ib:
+        loss_ib = torch.stack([
+            ib_loss(out, labels, args.beta_h, args.lambda_h, args.temperature)["total"]
+            for out in ib_outputs
+        ]).mean()
+        losses.append(args.lambda_ib * loss_ib)
+    if args.lambda_tcp:
+        losses.append(args.lambda_tcp * tcp_loss(ib_outputs, fusion["tcp"], labels))
+    if args.lambda_align:
+        losses.append(args.lambda_align * alignment_loss(projected, args.temperature))
+    if args.lambda_dis:
+        loss_dis = model.discrimination_loss(
+            ib_outputs, projected, labels, temperature=args.temperature, negatives=args.u_negatives
+        )
+        losses.append(args.lambda_dis * loss_dis)
+    if args.lambda_sep:
+        losses.append(args.lambda_sep * separation_loss(projected, normalized=args.sep_kind == "cka"))
+    return losses
+
+
 def train_epoch(model, batches, optimizer, device, args):
     model.train()
     total_loss = 0.0
@@ -79,23 +101,7 @@ def train_epoch(model, batches, optimizer, device, args):
 
         cls = rus_classification_loss(fusion, labels)
         losses = [cls["final"]]
-        if args.lambda_ib:
-            loss_ib = torch.stack([
-                ib_loss(out, labels, args.beta_h, args.lambda_h, args.temperature)["total"]
-                for out in ib_outputs
-            ]).mean()
-            losses.append(args.lambda_ib * loss_ib)
-        if args.lambda_tcp:
-            losses.append(args.lambda_tcp * tcp_loss(ib_outputs, fusion["tcp"], labels))
-        if args.lambda_align:
-            losses.append(args.lambda_align * alignment_loss(projected, args.temperature))
-        if args.lambda_dis:
-            loss_dis = model.discrimination_loss(
-                ib_outputs, projected, labels, temperature=args.temperature, negatives=args.u_negatives
-            )
-            losses.append(args.lambda_dis * loss_dis)
-        if args.lambda_sep:
-            losses.append(args.lambda_sep * separation_loss(projected, normalized=args.sep_kind == "cka"))
+        losses.extend(ru_regularizers(model, ib_outputs, projected, fusion, labels, args))
         rec = reconstruction_loss(fusion)
         losses.extend((
             args.lambda_decoder * rec["decoder"],

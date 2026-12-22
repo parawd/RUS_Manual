@@ -36,22 +36,22 @@ class ModalIB(nn.Module):
         )
         self.classifier = nn.Linear(latent_dim, num_classes)
 
-    def getDistribution(self, index, h_feature):
+    def getDistribution(self, index, h_feature, *, sample=True):
         params = self.gaussian_heads[index](h_feature)
         mu, raw_sigma = params.chunk(2, dim=1)
         sigma = F.softplus(raw_sigma) + 1e-7
 
         h_distribution = Independent(Normal(loc=mu, scale=sigma), 1)
-        h_feature = h_distribution.rsample()
+        h_feature = h_distribution.rsample() if sample else mu
         return h_feature, h_distribution
 
-    def forward(self, x):
+    def forward(self, x, *, sample=True):
         h_features = {}
         h_distributions = {}
 
         for index, block in enumerate(self.blocks):
             x = block(x)
-            h_features[index], h_distributions[index] = self.getDistribution(index, x)
+            h_features[index], h_distributions[index] = self.getDistribution(index, x, sample=sample)
 
         h_final = h_features[self.layer_num - 1]
         logits = self.classifier(h_final)
@@ -69,10 +69,10 @@ class MultiModalIB(nn.Module):
             for dim in input_dims
         )
 
-    def forward(self, views):
+    def forward(self, views, *, sample=True):
         if len(views) != len(self.models):
             raise ValueError("输入视图数必须和 input_dims 一致。")
-        return tuple(model(view) for model, view in zip(self.models, views))
+        return tuple(model(view, sample=sample) for model, view in zip(self.models, views))
 
 
 class MultiModalRUKV(MultiModalIB):
@@ -80,7 +80,7 @@ class MultiModalRUKV(MultiModalIB):
 
     def __init__(
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
-        *, hidden_dims=None, projection_dim=128,
+        *, hidden_dims=None, projection_dim=1024,
     ):
         super().__init__(
             input_dims, num_classes, hidden_dim, latent_dim,
@@ -96,15 +96,18 @@ class MultiModalRUKV(MultiModalIB):
             for _ in self.models
         )
 
-    def forward(self, views):
-        ib_outputs = super().forward(views)
+    def forward(self, views, *, sample=True, include_synergy=True):
+        ib_outputs = super().forward(views, sample=sample)
         rukv_outputs = []
         for encoder, heads, ib_output in zip(
             self.models, self.projection_heads, ib_outputs,
         ):
             h_features, _, _ = ib_output
             h = h_features[encoder.layer_num - 1]
-            rukv_outputs.append({name: head(h) for name, head in heads.items()})
+            rukv_outputs.append({
+                name: head(h) for name, head in heads.items()
+                if include_synergy or name in ("R", "U")
+            })
         return ib_outputs, tuple(rukv_outputs)
 
 
@@ -160,7 +163,7 @@ class MultiModalRUKVWithTCP(MultiModalRUKV):
 
     def __init__(
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
-        *, hidden_dims=None, projection_dim=128,
+        *, hidden_dims=None, projection_dim=1024,
     ):
         super().__init__(
             input_dims, num_classes, hidden_dim, latent_dim,
@@ -170,8 +173,10 @@ class MultiModalRUKVWithTCP(MultiModalRUKV):
             nn.Linear(latent_dim, 1) for _ in self.models
         )
 
-    def forward(self, views):
-        ib_outputs, rukv_outputs = super().forward(views)
+    def forward(self, views, *, sample=True, include_synergy=True):
+        ib_outputs, rukv_outputs = super().forward(
+            views, sample=sample, include_synergy=include_synergy,
+        )
         features = tuple(
             h_features[encoder.layer_num - 1]
             for encoder, (h_features, _, _) in zip(self.models, ib_outputs)
@@ -190,7 +195,7 @@ class MultiModalRUKVWithReconstruction(MultiModalRUKVWithTCP):
 
     def __init__(
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
-        *, hidden_dims=None, projection_dim=128, attention_heads=1,
+        *, hidden_dims=None, projection_dim=1024, attention_heads=1,
     ):
         super().__init__(
             input_dims, num_classes, hidden_dim, latent_dim,
@@ -208,15 +213,21 @@ class MultiModalRUKVWithReconstruction(MultiModalRUKVWithTCP):
         nn.init.zeros_(self.synergy_projection.bias)
         self.ts = nn.Parameter(torch.randn(1, 1, projection_dim) * 0.02)
 
-    def forward(self, views):
-        ib_outputs, rukv_outputs, fusion = super().forward(views)
+    def forward(self, views, *, sample=True, include_synergy=True):
+        ib_outputs, rukv_outputs, fusion = super().forward(
+            views, sample=sample, include_synergy=include_synergy,
+        )
 
         r_views = torch.stack([out["R"] for out in rukv_outputs], dim=1)
         tcp_scores = fusion["tcp"]
         r_weights = tcp_scores / tcp_scores.sum(dim=1, keepdim=True).clamp_min(1e-7)
         shared_r = (r_views * r_weights.unsqueeze(-1)).sum(dim=1)
         unique_views = tuple(out["U"] for out in rukv_outputs)
-        h_hat = self.decoder(torch.cat((shared_r, *unique_views), dim=1))
+        ru = torch.cat((shared_r, *unique_views), dim=1)
+        h_hat = self.decoder(ru)
+        fusion.update(R=shared_r, RU=ru, H_hat=h_hat)
+        if not include_synergy:
+            return ib_outputs, rukv_outputs, fusion
 
         # 每个模态提供一个 K token 和一个 V token。
         keys = torch.stack([out["K"] for out in rukv_outputs], dim=1)
@@ -227,8 +238,6 @@ class MultiModalRUKVWithReconstruction(MultiModalRUKVWithTCP):
         correction = self.synergy_projection(synergy)
 
         fusion.update({
-            "R": shared_r,
-            "H_hat": h_hat,
             "Ts": ts,
             "S": synergy,
             "delta": correction,
@@ -242,7 +251,7 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
 
     def __init__(
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
-        *, hidden_dims=None, projection_dim=128, attention_heads=1,
+        *, hidden_dims=None, projection_dim=1024, attention_heads=1,
         fusion_mode="decision", classifier_hidden_dim=256, concat_uniform_mix=0.0,
     ):
         super().__init__(
@@ -312,6 +321,69 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
             "final_probs": final_log_probs.exp(),
         })
         return ib_outputs, rukv_outputs, fusion
+
+
+
+class StagedRUS(MultiModalRUKVWithReconstruction):
+    """复用原 RUKV 和重构模型，由 S 补充 RU 的特征和分类残差。"""
+
+    def __init__(
+        self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
+        *, hidden_dims=None, projection_dim=1024, attention_heads=1,
+    ):
+        super().__init__(
+            input_dims, num_classes, hidden_dim, latent_dim, hidden_dims=hidden_dims,
+            projection_dim=projection_dim, attention_heads=attention_heads,
+        )
+        self.ru_classifier = nn.Linear(self.decoder.in_features, num_classes)
+        self.class_residual = nn.Linear(projection_dim, num_classes)
+        nn.init.zeros_(self.class_residual.weight)
+        nn.init.zeros_(self.class_residual.bias)
+        self.gamma_logit = nn.Parameter(torch.zeros(()))
+        self.register_buffer("alpha", torch.ones(()))
+        self.stage = "joint"
+
+    def set_stage(self, stage):
+        if stage not in ("ru", "s", "joint"):
+            raise ValueError(f"未知训练阶段 {stage}。")
+        self.stage = stage
+        self.zero_grad(set_to_none=True)
+        self.requires_grad_(stage != "s")
+        for heads in self.projection_heads:
+            heads["K"].requires_grad_(stage != "ru")
+            heads["V"].requires_grad_(stage != "ru")
+        self.cross_attention.requires_grad_(stage != "ru")
+        self.synergy_projection.requires_grad_(stage != "ru")
+        self.class_residual.requires_grad_(stage != "ru")
+        self.ts.requires_grad_(stage != "ru")
+        self.gamma_logit.requires_grad_(stage != "ru")
+        self.train(self.training)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.stage == "s":
+            # BatchNorm 只存在于模态 IB 中。其余冻结的 RU 组件是线性层。
+            self.models.eval()
+        return self
+
+    def forward(self, views, *, include_synergy=None):
+        if include_synergy is None:
+            include_synergy = self.stage != "ru"
+        ib, projected, fusion = super().forward(
+            views, sample=self.training and self.stage != "s",
+            include_synergy=include_synergy,
+        )
+        logits_ru = self.ru_classifier(fusion["RU"])
+        fusion["logits_ru"] = logits_ru
+        if include_synergy:
+            delta_logits = self.class_residual(fusion["S"])
+            gamma = self.gamma_logit.sigmoid()
+            fusion.update(
+                delta_logits=delta_logits, gamma=gamma,
+                logits_rus=logits_ru + gamma * delta_logits,
+                H_recon=fusion["H_hat"] + self.alpha * fusion["delta"],
+            )
+        return ib, projected, fusion
 
 
 def _unit_embedding(h):
