@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from residual import fit_residual_head
 from data import add_dataset_arguments, load_dataset_from_args
+from metrics import multilabel_metrics
 from model import (
     MultiModalRUSClassifier,
     alignment_loss,
@@ -108,15 +109,15 @@ def train_epoch(model, batches, optimizer, device, args):
         loss.backward()
         optimizer.step()
 
-        total_loss += loss.detach().item() * labels.numel()
-        total_samples += labels.numel()
+        total_loss += loss.detach().item() * len(labels)
+        total_samples += len(labels)
     return total_loss / total_samples
 
 
 @torch.inference_mode()
 def evaluate(model, batches, device, seed):
     model.eval()
-    log_probs = []
+    scores = []
     all_labels = []
     base_error = full_error = 0.0
     elements = 0
@@ -132,14 +133,24 @@ def evaluate(model, batches, device, seed):
                 torch.cuda.manual_seed(seed)
         for views, labels in batches:
             _, _, fusion = model(tuple(view.to(device) for view in views))
-            log_probs.append(fusion["final_log_probs"].cpu())
+            output_key = "final_logits" if model.multilabel else "final_log_probs"
+            scores.append(fusion[output_key].cpu())
             all_labels.append(labels)
             base_error += (fusion["Hf"] - fusion["H_hat"]).square().sum().item()
             full_error += (fusion["Hf"] - fusion["H_recon"]).square().sum().item()
             elements += fusion["Hf"].numel()
 
-    log_probs = torch.cat(log_probs)
+    scores = torch.cat(scores)
     labels = torch.cat(all_labels)
+    reconstruction = {
+        "mse_ru": base_error / elements,
+        "mse_rus": full_error / elements,
+        "gain": (base_error - full_error) / elements,
+    }
+    if model.multilabel:
+        return {**reconstruction, **multilabel_metrics(scores, labels)}
+
+    log_probs = scores
     confidence, predictions = log_probs.exp().max(dim=1)
     correct = predictions.eq(labels)
     num_classes = log_probs.size(1)
@@ -153,9 +164,7 @@ def evaluate(model, batches, device, seed):
     bins = (confidence * 15).long().clamp_max(14)
     bin_gaps = torch.bincount(bins, weights=confidence - correct.float(), minlength=15)
     return {
-        "mse_ru": base_error / elements,
-        "mse_rus": full_error / elements,
-        "gain": (base_error - full_error) / elements,
+        **reconstruction,
         "acc": correct.float().mean().item(),
         "macro_f1": macro_f1.item(),
         "nll": F.nll_loss(log_probs, labels).item(),
@@ -185,6 +194,7 @@ def main():
     model_config = {
         "input_dims": data.input_dims,
         "num_classes": data.num_classes,
+        "multilabel": data.multilabel,
         "hidden_dims": tuple(args.hidden_dims),
         "latent_dim": args.latent_dim,
         "projection_dim": args.projection_dim,
@@ -198,16 +208,17 @@ def main():
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     output = args.out or Path("runs_residual") / f"{args.dataset}_{args.fusion_mode}_{args.sep_kind}_{args.u_negatives}.pt"
     output.parent.mkdir(parents=True, exist_ok=True)
-    best_acc = -1.0
-    best_nll = float("inf")
+    score_key, loss_key = ("f1_micro", "bce") if data.multilabel else ("acc", "nll")
+    best_score = (-1.0, -float("inf"))
 
     print(f"dataset={args.dataset} fusion={args.fusion_mode} modalities={data.modalities}")
     for epoch in range(1, args.epochs + 1):
         training_loss = train_epoch(model, loaders["train"], optimizer, device, args)
         val = evaluate(model, loaders["val"], device, args.seed)
         print(f"epoch={epoch} train_loss={training_loss:.4f} val {format_metrics(val)}")
-        if (val["acc"], -val["nll"]) > (best_acc, -best_nll):
-            best_acc, best_nll = val["acc"], val["nll"]
+        score = (val[score_key], -val[loss_key])
+        if score > best_score:
+            best_score = score
             temporary = output.with_suffix(output.suffix + ".tmp")
             torch.save({
                 "model_state": model.state_dict(),

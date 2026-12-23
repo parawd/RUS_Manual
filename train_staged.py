@@ -10,7 +10,8 @@ import torch
 import torch.nn.functional as F
 
 from data import add_dataset_arguments, load_dataset_from_args
-from model import StagedRUS
+from metrics import multilabel_metrics
+from model import StagedRUS, classification_loss
 from residual import residual_coefficients
 from train import ru_regularizers
 
@@ -26,13 +27,13 @@ def loss_for_stage(model, ib, projected, fusion, labels, stage, args):
     if stage != "s":
         losses.extend(ru_regularizers(model, ib, projected, fusion, labels, args))
         losses.append(args.lambda_decoder * F.mse_loss(fusion["H_hat"], target))
-        losses.append(F.cross_entropy(fusion["logits_ru"], labels))
+        losses.append(classification_loss(fusion["logits_ru"], labels))
     if stage != "ru":
         # alpha 只用于校准重构，零门控也不影响残差头继续学习。
         residual = target - fusion["H_hat"].detach()
         losses.append(args.lambda_rec * F.mse_loss(fusion["delta"], residual))
         logits = fusion["logits_ru"].detach() + fusion["gamma"] * fusion["delta_logits"]
-        losses.append(args.lambda_cls * F.cross_entropy(logits, labels))
+        losses.append(args.lambda_cls * classification_loss(logits, labels))
     return torch.stack(losses).sum()
 
 
@@ -88,6 +89,7 @@ def calibrate_residuals(model, train_loader, device, args, *, fit_ridge):
 def evaluate(model, loader, device, *, include_synergy=True, ridge=None):
     model.eval()
     totals = {}
+    multilabel_logits, multilabel_targets = {}, []
     for views, labels in batches(loader, device):
         _, _, output = model(views, include_synergy=include_synergy)
         target = output["Hf"]
@@ -103,18 +105,33 @@ def evaluate(model, loader, device, *, include_synergy=True, ridge=None):
             f"mse_{name}": (prediction - target).square().mean(dim=1).sum()
             for name, prediction in reconstructions.items()
         }
-        for name, logits in classifiers.items():
-            values[f"ce_{name}"] = F.cross_entropy(logits, labels, reduction="sum")
-            values[f"acc_{name}"] = (logits.argmax(dim=1) == labels).sum()
+        if model.multilabel:
+            multilabel_targets.append(labels.cpu())
+            for name, logits in classifiers.items():
+                multilabel_logits.setdefault(name, []).append(logits.cpu())
+        else:
+            for name, logits in classifiers.items():
+                values[f"ce_{name}"] = F.cross_entropy(logits, labels, reduction="sum")
+                values[f"acc_{name}"] = (logits.argmax(dim=1) == labels).sum()
         for name, value in values.items():
             totals[name] = totals.get(name, 0.0) + value.item()
 
     metrics = {name: value / len(loader.dataset) for name, value in totals.items()}
+    if model.multilabel:
+        labels = torch.cat(multilabel_targets)
+        for name, logits in multilabel_logits.items():
+            scores = multilabel_metrics(torch.cat(logits), labels)
+            metrics.update({f"{metric}_{name}": value for metric, value in scores.items()})
     if include_synergy:
         metrics["gain_rec"] = metrics["mse_ru"] - metrics["mse_rus"]
         metrics["gain_rec_raw"] = metrics["mse_ru"] - metrics["mse_raw_rus"]
-        metrics["gain_cls"] = metrics["ce_ru"] - metrics["ce_rus"]
-        metrics["gain_acc"] = metrics["acc_rus"] - metrics["acc_ru"]
+        if model.multilabel:
+            metrics["gain_cls"] = metrics["bce_ru"] - metrics["bce_rus"]
+            for name in ("f1_micro", "f1_macro", "subset_acc"):
+                metrics[f"gain_{name}"] = metrics[f"{name}_rus"] - metrics[f"{name}_ru"]
+        else:
+            metrics["gain_cls"] = metrics["ce_ru"] - metrics["ce_rus"]
+            metrics["gain_acc"] = metrics["acc_rus"] - metrics["acc_ru"]
     if ridge is not None:
         metrics["gain_rec_ridge"] = metrics["mse_ru"] - metrics["mse_ridge"]
     return metrics
@@ -177,6 +194,7 @@ def main():
     model_config = {
         "input_dims": dataset.input_dims,
         "num_classes": dataset.num_classes,
+        "multilabel": dataset.multilabel,
         "projection_dim": args.projection_dim,
         "hidden_dims": tuple(args.hidden_dims),
         "latent_dim": args.latent_dim,

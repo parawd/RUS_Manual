@@ -112,7 +112,7 @@ class MultiModalRUKV(MultiModalIB):
 
 
     def discrimination_loss(self, ib_outputs, rukv_outputs, labels, temperature=0.1, negatives="sum"):
-        """同模态独立重采样为正对，跨模态同样本与模态内异类样本为负对。"""
+        """同模态重采样为正对，跨模态同样本及无共同标签的样本为负对。"""
         if temperature <= 0.0:
             raise ValueError("temperature 必须大于 0。")
         if len(self.models) < 2:
@@ -121,10 +121,10 @@ class MultiModalRUKV(MultiModalIB):
             raise ValueError("IB 和 RUKV 输出数必须与模型的模态数一致。")
 
         embeddings = [_unit_embedding(out["U"]) for out in rukv_outputs]
-        if labels.shape != (embeddings[0].size(0),) or labels.dtype != torch.long:
-            raise ValueError("labels 必须为形状 [B] 的 torch.long 张量。")
-        different_labels = labels[:, None].ne(labels[None, :])
-        targets = torch.zeros_like(labels)
+        batch_size = embeddings[0].size(0)
+        self_pairs = torch.eye(batch_size, dtype=torch.bool, device=labels.device)
+        different_labels = ~_shared_label_pairs(labels, batch_size) & ~self_pairs
+        targets = torch.zeros(batch_size, dtype=torch.long, device=labels.device)
         losses = []
 
         for i, (encoder, heads, ib_output) in enumerate(zip(
@@ -253,6 +253,7 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
         *, hidden_dims=None, projection_dim=1024, attention_heads=1,
         fusion_mode="decision", classifier_hidden_dim=256, concat_uniform_mix=0.0,
+        multilabel=False,
     ):
         super().__init__(
             input_dims, num_classes, hidden_dim, latent_dim,
@@ -266,6 +267,7 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
 
         self.fusion_mode = fusion_mode
         self.concat_uniform_mix = concat_uniform_mix
+        self.multilabel = multilabel
         num_modalities = len(self.models)
         self.branch_names = ("R", *(f"U{i + 1}" for i in range(num_modalities)), "S")
         branch_dims = (projection_dim,) * (num_modalities + 2)
@@ -299,10 +301,15 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
         weights = log_weights.exp()
 
         if self.fusion_mode == "decision":
-            branch_log_probs = F.log_softmax(branch_logits, dim=-1)
-            final_log_probs = torch.logsumexp(
-                branch_log_probs + log_weights.unsqueeze(-1), dim=1
-            )
+            log_weights = log_weights.unsqueeze(-1)
+            if self.multilabel:
+                # 分别混合各标签为正和为负的概率，再用对数几率计算稳定的 BCE。
+                final_log_probs = torch.logsumexp(F.logsigmoid(branch_logits) + log_weights, dim=1)
+                log_negative = torch.logsumexp(F.logsigmoid(-branch_logits) + log_weights, dim=1)
+                fusion["final_logits"] = final_log_probs - log_negative
+            else:
+                branch_log_probs = F.log_softmax(branch_logits, dim=-1)
+                final_log_probs = torch.logsumexp(branch_log_probs + log_weights, dim=1)
         else:
             mix = self.concat_uniform_mix
             weights = (1.0 - mix) * weights + mix / len(branches)
@@ -310,7 +317,11 @@ class MultiModalRUSClassifier(MultiModalRUKVWithReconstruction):
                 weight * z for weight, z in zip(weights.split(1, dim=1), branches)
             ], dim=1)
             logits = self.fusion_classifier(weighted_features)
-            final_log_probs = F.log_softmax(logits, dim=-1)
+            if self.multilabel:
+                fusion["final_logits"] = logits
+                final_log_probs = F.logsigmoid(logits)
+            else:
+                final_log_probs = F.log_softmax(logits, dim=-1)
 
         fusion.update({
             "branch_names": self.branch_names,
@@ -329,13 +340,14 @@ class StagedRUS(MultiModalRUKVWithReconstruction):
 
     def __init__(
         self, input_dims, num_classes, hidden_dim=1024, latent_dim=1024,
-        *, hidden_dims=None, projection_dim=1024, attention_heads=1,
+        *, hidden_dims=None, projection_dim=1024, attention_heads=1, multilabel=False,
     ):
         super().__init__(
             input_dims, num_classes, hidden_dim, latent_dim, hidden_dims=hidden_dims,
             projection_dim=projection_dim, attention_heads=attention_heads,
         )
         self.ru_classifier = nn.Linear(self.decoder.in_features, num_classes)
+        self.multilabel = multilabel
         self.class_residual = nn.Linear(projection_dim, num_classes)
         nn.init.zeros_(self.class_residual.weight)
         nn.init.zeros_(self.class_residual.bias)
@@ -453,8 +465,27 @@ def separation_loss(rukv_outputs, normalized=False):
     return torch.stack([hsic(out["R"], out["U"], normalized) for out in rukv_outputs]).mean()
 
 
+def _shared_label_pairs(labels, batch_size):
+    if labels.shape == (batch_size,) and labels.dtype == torch.long:
+        return labels[:, None].eq(labels[None, :])
+    if labels.ndim == 2 and len(labels) == batch_size and labels.is_floating_point():
+        indicators = labels.float()
+        return indicators @ indicators.T > 0
+    raise ValueError("标签应为整数类别 [B] 或浮点二值矩阵 [B,L]。")
+
+
+def classification_loss(logits, labels):
+    if labels.ndim == 2:
+        if labels.shape != logits.shape or not labels.is_floating_point():
+            raise ValueError("多标签分类需要与 logits 同形状的浮点二值标签。")
+        return F.binary_cross_entropy_with_logits(logits, labels.to(logits))
+    if labels.shape != (logits.shape[0],) or labels.dtype != torch.long:
+        raise ValueError("标签应为形状 [B] 的 torch.long 张量。")
+    return F.cross_entropy(logits, labels)
+
+
 def supervised_contrastive_loss(h, labels, temperature=0.1):
-    """同一模态内，同类不同样本为正对，异类样本为负对。"""
+    """同一模态内，有共同标签的不同样本为正对。"""
     if temperature <= 0.0:
         raise ValueError("temperature 必须大于 0。")
     if h.shape[0] < 2:
@@ -467,7 +498,7 @@ def supervised_contrastive_loss(h, labels, temperature=0.1):
     similarity = (unit_h @ unit_h.T) / temperature
 
     self_pairs = torch.eye(h.shape[0], dtype=torch.bool, device=h.device)
-    positive_pairs = labels[:, None].eq(labels[None, :]) & ~self_pairs
+    positive_pairs = _shared_label_pairs(labels, len(h)) & ~self_pairs
     log_denom = similarity.masked_fill(self_pairs, -torch.inf).logsumexp(
         dim=1, keepdim=True
     )
@@ -482,8 +513,6 @@ def supervised_contrastive_loss(h, labels, temperature=0.1):
 
 def ib_loss(output, labels, beta_h=1.0, lambda_h=1.0, temperature=0.1):
     h_features, logits, h_distributions = output
-    if labels.shape != (logits.shape[0],) or labels.dtype != torch.long:
-        raise ValueError("labels 必须为形状 [B] 的 torch.long 张量。")
     if beta_h < 0.0 or lambda_h < 0.0:
         raise ValueError("损失权重必须为非负数。")
 
@@ -495,7 +524,7 @@ def ib_loss(output, labels, beta_h=1.0, lambda_h=1.0, temperature=0.1):
         kl_per_layer.append(kl_divergence(posterior, prior).mean() / mu.size(-1))
 
     kl = torch.stack(kl_per_layer).mean()
-    ce = F.cross_entropy(logits, labels)
+    ce = classification_loss(logits, labels)
 
     supcon = logits.new_zeros(())
     if lambda_h > 0.0:
@@ -509,12 +538,18 @@ def ib_loss(output, labels, beta_h=1.0, lambda_h=1.0, temperature=0.1):
 
 
 def _tcp_regression_loss(logits, tcp_scores, labels):
-    if labels.shape != (tcp_scores.shape[0],) or labels.dtype != torch.long:
-        raise ValueError("labels 必须为形状 [B] 的 torch.long 张量。")
     with torch.no_grad():
-        targets = logits.softmax(dim=-1).gather(
-            -1, labels[:, None, None].expand(-1, logits.size(1), 1)
-        ).squeeze(-1)
+        if labels.ndim == 2:
+            if labels.shape != (logits.shape[0], logits.shape[-1]) or not labels.is_floating_point():
+                raise ValueError("多标签 TCP 需要浮点二值标签 [B,L]。")
+            # 用各标签的正确二元状态概率取平均，得到每个分支的一个置信度。
+            targets = torch.where(labels[:, None, :].bool(), logits, -logits).sigmoid().mean(dim=-1)
+        else:
+            if labels.shape != (tcp_scores.shape[0],) or labels.dtype != torch.long:
+                raise ValueError("单标签 TCP 需要形状 [B] 的 torch.long 标签。")
+            targets = logits.softmax(dim=-1).gather(
+                -1, labels[:, None, None].expand(-1, logits.size(1), 1)
+            ).squeeze(-1)
     return F.mse_loss(tcp_scores, targets.to(tcp_scores.dtype))
 
 
@@ -525,12 +560,19 @@ def tcp_loss(ib_outputs, tcp_scores, labels):
 
 
 def rus_classification_loss(fusion, labels):
-    """最终分类 NLL、分支独立分类 CE 和分支 TCP 回归 MSE。"""
+    """最终与分支分类损失，以及分支 TCP 回归损失。"""
     logits = fusion["branch_logits"]
-    targets = labels[:, None].expand(-1, logits.size(1))
+    if labels.ndim == 2:
+        final = classification_loss(fusion["final_logits"], labels)
+        targets = labels[:, None, :].expand_as(logits).to(logits)
+        branch = F.binary_cross_entropy_with_logits(logits, targets)
+    else:
+        final = F.nll_loss(fusion["final_log_probs"], labels)
+        targets = labels[:, None].expand(-1, logits.size(1))
+        branch = F.cross_entropy(logits.transpose(1, 2), targets)
     return {
-        "final": F.nll_loss(fusion["final_log_probs"], labels),
-        "branch_ce": F.cross_entropy(logits.transpose(1, 2), targets),
+        "final": final,
+        "branch_ce": branch,
         "branch_tcp": _tcp_regression_loss(logits, fusion["branch_tcp"], labels),
     }
 

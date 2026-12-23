@@ -23,10 +23,19 @@ _FILENAMES = {
     "scene15": ("Scene15.mat", "scene15.mat", "Scene-15.mat", "15Scene.mat", "scene15_mtv.mat"),
     "cub": ("CUB.mat", "cub.mat", "cub_googlenet_doc2vec_c10.mat"),
     "pie": ("PIE.mat", "pie.mat"),
+    "coil20": ("COIL20.mat", "coil20.mat"),
+    "esp-game": ("ESP-Game.mat", "esp_game.mat", "espgame.mat"),
+    "mirflickr": ("MIRFlickr.mat", "mirflickr.mat"),
+    "nus-wide": ("NUS-WIDE.mat", "NUS_WIDE.mat", "nuswide.mat"),
+    "prokaryotic": ("Prokaryotic.mat", "prokaryotic.mat"),
+    "event8": ("Event8.mat", "event8.mat", "Event8.npz", "event8.npz"),
+    "nus22": ("NUS22.mat", "nus22.mat", "NUS22.npz", "nus22.npz"),
+    "wvu": ("WVU.mat", "wvu.mat", "WVU.npz", "wvu.npz"),
     "mosi": ("aligned_50_pooled.pkl", "mosi_aligned_50.pkl", "aligned_50.pkl", "mosi.pkl"),
     "mosei": ("mosei.pkl", "MOSEI.pkl"),
 }
 DATASETS = (*_FILENAMES, "har", "mfeat")
+_DATASET_ALIASES = {"espgame": "esp-game", "nuswide": "nus-wide", "mir-flickr": "mirflickr"}
 _MFEAT_WIDTHS = {"fac": 216, "fou": 76, "kar": 64, "mor": 6, "pix": 240, "zer": 47}
 _MAT_LABELS = ("gt", "y", "gnd", "labels", "label", "truth", "truelabel")
 _SENTIMENT_VIEWS = {
@@ -43,7 +52,7 @@ _SPLITS = {
 
 @dataclass
 class DataSplit:
-    """views 中的各矩阵是 float32 [N, D]，labels 是 int64 [N]。"""
+    """各视图为 float32 [N,D]，标签为 int64 [N] 或 float32 [N,L]。"""
 
     views: tuple[np.ndarray, ...]
     labels: np.ndarray
@@ -51,7 +60,7 @@ class DataSplit:
     def __len__(self) -> int:
         return len(self.labels)
 
-    def __getitem__(self, index: int) -> tuple[tuple[np.ndarray, ...], np.int64]:
+    def __getitem__(self, index: int) -> tuple[tuple[np.ndarray, ...], np.int64 | np.ndarray]:
         return tuple(view[index] for view in self.views), self.labels[index]
 
     def subset(self, indices: np.ndarray) -> DataSplit:
@@ -66,6 +75,10 @@ class DatasetBundle:
     modalities: tuple[str, ...]
     class_values: tuple[int, ...]
     path: Path
+
+    @property
+    def multilabel(self) -> bool:
+        return self.train.labels.ndim == 2
 
     @property
     def input_dims(self) -> tuple[int, ...]:
@@ -124,8 +137,10 @@ def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> 
         "mosi": ("mosi", "MOSI", "mosi_aligned_50"),
         "mosei": ("mosei", "MOSEI"),
     }
-    for filename in _FILENAMES[name]:
-        for folder in (*folders[name], ""):
+    filenames = _FILENAMES[name]
+    candidates = folders.get(name, (name, *(Path(filename).stem for filename in filenames)))
+    for filename in filenames:
+        for folder in (*candidates, ""):
             candidate = root / folder / filename
             if candidate.is_file():
                 return candidate
@@ -180,6 +195,25 @@ def _stratified_split(
     return {name: full.subset(rng.permutation(idx)) for name, idx in buckets.items() if idx}
 
 
+def _split_features(full: DataSplit, val_ratio: float, test_ratio: float, seed: int):
+    if full.labels.ndim == 1:
+        return _stratified_split(full, val_ratio, test_ratio, seed)
+
+    # 多标签数据按样本划分，保留所有标签列和视图的对应关系。
+    indices = np.random.default_rng(seed).permutation(len(full))
+    n_val = max(1, round(len(full) * val_ratio))
+    n_test = max(1, round(len(full) * test_ratio)) if test_ratio else 0
+    if n_val + n_test >= len(full):
+        raise ValueError("样本数量不足以按给定比例划分多标签数据集。")
+    splits = {
+        "train": full.subset(indices[n_val + n_test:]),
+        "val": full.subset(indices[:n_val]),
+    }
+    if n_test:
+        splits["test"] = full.subset(indices[n_val:n_val + n_test])
+    return splits
+
+
 def _read_mat(path: Path) -> dict:
     from scipy.io import loadmat
 
@@ -209,14 +243,20 @@ def _read_mat(path: Path) -> dict:
 
 
 def _mat_partition(
-    data: dict, label_keys: Sequence[str], mat_sample_axis: str,
+    data: dict, label_keys: Sequence[str], mat_sample_axis: str, *, multilabel=False,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     from scipy.sparse import issparse
 
     label_key = _field(data, label_keys, "MAT 标签")
-    labels = _labels(data[label_key], label_key)
-    if np.any(labels != np.floor(labels)):
-        raise ValueError(f"{label_key} 必须包含整数类别标签。")
+    raw_labels = data[label_key]
+    if multilabel:
+        labels = _numeric_array(raw_labels.toarray() if issparse(raw_labels) else raw_labels, label_key)
+        if labels.ndim != 2 or labels.shape[1] < 2 or not np.isin(labels, (0, 1)).all():
+            raise ValueError(f"{label_key} 必须是 [样本数, 标签数] 的二值矩阵。")
+    else:
+        labels = _labels(raw_labels, label_key)
+        if np.any(labels != np.floor(labels)):
+            raise ValueError(f"{label_key} 必须包含整数类别标签。")
     numbered = sorted(
         (key for key in data if re.fullmatch(r"(x|view|fea|feature)_?\d+", key)),
         key=lambda key: int(re.search(r"\d+$", key)[0]),
@@ -224,7 +264,7 @@ def _mat_partition(
     if len(numbered) >= 2:
         sources = [data[key] for key in numbered]
     else:
-        key = _field(data, ("x", "fea", "views", "features", "data", "xcell"), "MAT 特征")
+        key = _field(data, ("x", "fea", "view", "views", "features", "data", "xcell"), "MAT 特征")
         cells = np.asarray(data[key])
         if cells.dtype != object:
             raise ValueError(f"MAT {key} 需要包含多个视图的 cell 数组。")
@@ -234,20 +274,30 @@ def _mat_partition(
     for i, source in enumerate(sources, start=1):
         name = f"view{i}"
         matrix = _numeric_array(source.toarray() if issparse(source) else source, name)
-        if matrix.ndim != 2:
-            raise ValueError(f"{name} 需要二维矩阵，得到 {matrix.shape}。")
-        if mat_sample_axis == "auto" and matrix.shape == (len(labels), len(labels)):
+        if matrix.ndim < 2:
+            raise ValueError(f"{name} 至少需要样本轴和特征轴，得到 {matrix.shape}。")
+        if mat_sample_axis == "auto" and matrix.shape[0] == matrix.shape[-1] == len(labels):
             raise ValueError(f"{name} 的样本轴不明确，请指定 mat_sample_axis='rows' 或 'cols'。")
         if mat_sample_axis == "cols" or (mat_sample_axis == "auto" and matrix.shape[0] != len(labels)):
-            matrix = matrix.T
+            matrix = np.moveaxis(matrix, -1, 0)
         if matrix.shape[0] != len(labels):
             raise ValueError(f"{name} 有 {matrix.shape[0]} 行，标签有 {len(labels)} 项。")
-        views[name] = np.asarray(matrix, dtype=np.float32)
+        views[name] = np.asarray(matrix, dtype=np.float32).reshape(len(labels), -1)
     return labels, views
 
 
-def _load_mat(path, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed):
-    data = _read_mat(path)
+def _load_features(path, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed, *, multilabel):
+    if path.suffix.lower() == ".npz":
+        # 论文代码导出的视图以 view_0、view_1 等键保存，无需 pickle。
+        with np.load(path, allow_pickle=False) as archive:
+            data = {key.lower(): archive[key] for key in archive.files}
+        if "n_views" in data:
+            count = _numeric_array(data["n_views"], "NPZ n_views")
+            indices = sorted(int(key[5:]) for key in data if re.fullmatch(r"view_\d+", key))
+            if count.size != 1 or count.item() != len(indices) or indices != list(range(len(indices))):
+                raise ValueError("NPZ n_views 必须与从 view_0 开始的连续视图字段一致。")
+    else:
+        data = _read_mat(path)
     label_keys = (label_key.lower(),) if label_key else _MAT_LABELS
     groups = {}
     for split, aliases in _SPLITS.items():
@@ -263,21 +313,21 @@ def _load_mat(path, modalities, label_key, mat_sample_axis, val_ratio, test_rati
     if groups and not {"train", "test"} <= groups.keys():
         raise ValueError("MAT 文件有预设划分时，需要同时提供训练集和测试集。")
     training = groups.pop("train") if groups else data
-    labels, views = _mat_partition(training, label_keys, mat_sample_axis)
+    labels, views = _mat_partition(training, label_keys, mat_sample_axis, multilabel=multilabel)
     names = _select_views(modalities, tuple(views))
     train = DataSplit(tuple(views[name] for name in names), labels)
 
     if not groups:
-        return _stratified_split(train, val_ratio, test_ratio, seed), names
+        return _split_features(train, val_ratio, test_ratio, seed), names
 
     splits = {"train": train}
     for split, group in groups.items():
-        labels, partition = _mat_partition(group, label_keys, mat_sample_axis)
+        labels, partition = _mat_partition(group, label_keys, mat_sample_axis, multilabel=multilabel)
         if tuple(partition) != tuple(views):
             raise ValueError(f"MAT {split} 的视图与训练集不同。")
         splits[split] = DataSplit(tuple(partition[name] for name in names), labels)
     if "val" not in splits:
-        splits.update(_stratified_split(train, val_ratio, 0.0, seed))
+        splits.update(_split_features(train, val_ratio, 0.0, seed))
     return splits, names
 
 
@@ -464,21 +514,30 @@ def _load_sentiment(name, path, modalities, task, zero_policy, label_key, sentim
 
 def _prepare(splits, class_values, standardize):
     train = splits["train"]
-    train_classes = np.unique(train.labels)
-    if len(train_classes) < 2:
-        raise ValueError("训练集预处理后需要至少两个类别。")
-    classes = train_classes if class_values is None else class_values
+    multilabel = train.labels.ndim == 2
+    if multilabel:
+        classes = np.arange(train.labels.shape[1])
+    else:
+        train_classes = np.unique(train.labels)
+        if len(train_classes) < 2:
+            raise ValueError("训练集预处理后需要至少两个类别。")
+        classes = train_classes if class_values is None else class_values
     dims = tuple(view.shape[1] for view in train.views)
     for name, split in splits.items():
         if not len(split):
             raise ValueError(f"{name} 集在预处理后为空。")
         if tuple(view.shape for view in split.views) != tuple((len(split), d) for d in dims):
             raise ValueError(f"{name} 集的特征维度或样本数量与标签及训练集不一致。")
-        if not np.isin(split.labels, classes).all():
-            raise ValueError(f"{name} 集含有标签映射之外的类别。")
         if not all(np.isfinite(view).all() for view in split.views):
             raise ValueError(f"{name} 集包含非有限特征。")
-        split.labels = np.searchsorted(classes, split.labels).astype(np.int64)
+        if multilabel:
+            if split.labels.shape != (len(split), len(classes)):
+                raise ValueError(f"{name} 集的标签列与训练集不一致。")
+            split.labels = split.labels.astype(np.float32)
+        else:
+            if not np.isin(split.labels, classes).all():
+                raise ValueError(f"{name} 集含有标签映射之外的类别。")
+            split.labels = np.searchsorted(classes, split.labels).astype(np.int64)
 
     if standardize:
         # 按视图拟合训练集统计量，再应用到验证集和测试集。
@@ -492,6 +551,11 @@ def _prepare(splits, class_values, standardize):
                 if not np.isfinite(split.views[i]).all():
                     raise ValueError("标准化后的特征超出了 float32 数值范围。")
     return tuple(int(label) for label in classes)
+
+
+def _dataset_name(name: str) -> str:
+    normalized = name.casefold().removesuffix(".mat").replace("_", "-")
+    return _DATASET_ALIASES.get(normalized, normalized)
 
 
 def load_dataset(
@@ -513,13 +577,13 @@ def load_dataset(
 ) -> DatasetBundle:
     """加载一个支持的数据集。
 
-    MAT 默认读取全部视图，可通过 modalities=("view1", "view2") 指定。
-    无预设划分时按类别划分，比例按总样本数计算。MAT 已有独立测试集时，
+    MAT/NPZ 默认读取全部视图，可通过 modalities=("view1", "view2") 指定。
+    无预设划分时，单标签按类别划分，多标签按样本划分。MAT 已有独立测试集时，
     缺少的验证集从原训练集划分。HAR 保留官方测试集，优先按参与者划分验证集。
     MOSI/MOSEI 使用文件已有划分和预提取特征，二分类默认过滤零分样本，
     可设 zero_policy="nonnegative" 保留。
     """
-    name = name.casefold().removesuffix(".mat")
+    name = _dataset_name(name)
     if name not in DATASETS:
         raise ValueError(f"未知数据集 {name}，可用数据集为 {DATASETS}。")
     source = _resolve_path(name, path, data_root)
@@ -543,8 +607,9 @@ def load_dataset(
         else:
             if mat_sample_axis not in ("auto", "rows", "cols"):
                 raise ValueError("mat_sample_axis 应为 auto、rows 或 cols。")
-            splits, names = _load_mat(
+            splits, names = _load_features(
                 source, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed,
+                multilabel=name == "mirflickr",
             )
         class_values = None
     classes = _prepare(splits, class_values, standardize)
@@ -552,7 +617,7 @@ def load_dataset(
 
 
 def add_dataset_arguments(parser) -> None:
-    parser.add_argument("--dataset", required=True, choices=DATASETS)
+    parser.add_argument("--dataset", required=True, type=_dataset_name, choices=DATASETS)
     parser.add_argument("--data", dest="path", type=Path, help="数据文件或 HAR/mfeat 目录")
     parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parent / "datasets")
     parser.add_argument("--modalities", nargs="+")
@@ -584,7 +649,8 @@ def main() -> None:
     dataset = load_dataset_from_args(parser.parse_args())
 
     print(f"文件 {dataset.path}")
-    print(f"视图 {dict(zip(dataset.modalities, dataset.input_dims))}，类别数 {dataset.num_classes}")
+    label_kind = "标签数" if dataset.multilabel else "类别数"
+    print(f"视图 {dict(zip(dataset.modalities, dataset.input_dims))}，{label_kind} {dataset.num_classes}")
     for name, split in (("train", dataset.train), ("val", dataset.val), ("test", dataset.test)):
         print(f"{name:>5}  {len(split):>5} 个样本")
 

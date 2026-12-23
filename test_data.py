@@ -141,6 +141,58 @@ class DatasetLoaderTests(unittest.TestCase):
         self.assertTrue(valid.all())
         self.assertTrue(np.isnan(frames[:, 1]).all())
 
+    def test_coil20_flattens_image_views_without_mixing_samples(self):
+        rows = np.arange(12 * 2 * 3).reshape(12, 2, 3)
+        labels = np.repeat((1, 2), 6)
+        savemat(self.root / "COIL20.mat", {
+            "X1": rows, "X2": np.moveaxis(rows + 17, 0, -1), "Y": labels,
+        })
+        bundle = load_dataset("coil20", data_root=self.root, standardize=False)
+        self.assertEqual(bundle.input_dims, (6, 6))
+        self.assertFalse(bundle.multilabel)
+        for split in (bundle.train, bundle.val, bundle.test):
+            np.testing.assert_array_equal(split.views[1], split.views[0] + 17)
+            np.testing.assert_array_equal(split.labels, split.views[0][:, 0] // 36)
+
+    def test_mirflickr_preserves_every_label_and_aligned_view(self):
+        ids = np.arange(20)
+        labels = np.column_stack((ids % 2, ids % 3 == 0, ids % 5 == 0))
+        views = np.empty((1, 2), dtype=object)
+        views[0, 0] = ids[:, None]
+        views[0, 1] = (ids + 5)[:, None]
+        savemat(self.root / "MIRFlickr.mat", {"view": views, "label": labels})
+        bundle = load_dataset("mirflickr", data_root=self.root, standardize=False)
+        self.assertTrue(bundle.multilabel)
+        self.assertEqual(bundle.num_classes, 3)
+        all_ids = []
+        for split in (bundle.train, bundle.val, bundle.test):
+            idx = split.views[0][:, 0].astype(int)
+            all_ids.extend(idx)
+            self.assertEqual(split.labels.dtype, np.float32)
+            np.testing.assert_array_equal(split.labels, labels[idx])
+            np.testing.assert_array_equal(split.views[1][:, 0], idx + 5)
+        self.assertEqual(sorted(all_ids), list(ids))
+
+        labels[0, 0] = 2
+        savemat(self.root / "MIRFlickr.mat", {"view": views, "label": labels})
+        with self.assertRaisesRegex(ValueError, "二值矩阵"):
+            load_dataset("mirflickr", data_root=self.root)
+
+    def test_npz_accepts_numbered_views_and_validates_view_count(self):
+        destination = self.root / "NUS22.npz"
+        fields = {
+            "labels": np.repeat((3, 7), 8),
+            "view_0": np.zeros((16, 3)),
+            "view_1": np.ones((16, 8)),
+        }
+        np.savez(destination, n_views=2, **fields)
+        bundle = load_dataset("nus22", data_root=self.root)
+        self.assertEqual(bundle.input_dims, (3, 8))
+        self.assertEqual(bundle.class_values, (3, 7))
+        np.savez(destination, n_views=3, **fields)
+        with self.assertRaisesRegex(ValueError, "n_views"):
+            load_dataset("nus22", data_root=self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
