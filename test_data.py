@@ -3,12 +3,14 @@ import pickle
 import tarfile
 import tempfile
 import unittest
+from zipfile import ZipFile
 from pathlib import Path
 
 import numpy as np
 from scipy.io import savemat
 
 from data import _pool_sentiment, load_dataset
+from prepare_caltech256 import prepare
 
 
 class DatasetLoaderTests(unittest.TestCase):
@@ -192,6 +194,56 @@ class DatasetLoaderTests(unittest.TestCase):
         np.savez(destination, n_views=3, **fields)
         with self.assertRaisesRegex(ValueError, "n_views"):
             load_dataset("nus22", data_root=self.root)
+
+    def test_caltech256_loads_published_mat_layout(self):
+        labels = np.repeat((1, 4, 257), 5)
+        views = np.empty((1, 3), dtype=object)
+        for index, width in enumerate((4, 6, 8)):
+            views[0, index] = np.broadcast_to(labels[:, None], (len(labels), width)).copy()
+        savemat(self.root / "Caltech256_fea.mat", {"X": views, "gnd": labels[:, None]})
+        bundle = load_dataset("Caltech-256", data_root=self.root, standardize=False)
+        self.assertEqual(bundle.input_dims, (4, 6, 8))
+        self.assertEqual(bundle.class_values, (1, 4, 257))
+        for split in (bundle.train, bundle.val, bundle.test):
+            np.testing.assert_array_equal(split.views[0][:, 0], np.asarray(bundle.class_values)[split.labels])
+
+    def test_caltech256_prepares_same_features_from_directory_zip_and_tar(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is required for raw image preprocessing")
+
+        images = self.root / "256_ObjectCategories"
+        paths = []
+        for label, category in ((1, "001.example"), (257, "257.clutter")):
+            folder = images / category
+            folder.mkdir(parents=True)
+            for sample in range(1, 5):
+                path = folder / f"{label:03d}_{sample:04d}.jpg"
+                Image.new("RGB", (27, 31), (label % 255, sample * 35, 120)).save(path)
+                paths.append(path)
+        zip_path = self.root / "Caltech256-images.zip"
+        tar_path = self.root / "256_ObjectCategories.tar"
+        with ZipFile(zip_path, "w") as zip_file, tarfile.open(tar_path, "w") as tar_file:
+            for path in reversed(paths):
+                name = path.relative_to(self.root).as_posix()
+                zip_file.write(path, name)
+                tar_file.add(path, arcname=name)
+
+        reference = self.root / "from-folder.npz"
+        self.assertEqual(prepare(images, reference), (8, 2))
+        with self.assertRaises(FileExistsError):
+            prepare(images, reference)
+        with np.load(reference, allow_pickle=False) as first:
+            for path in (zip_path, tar_path):
+                output = path.with_suffix(".npz")
+                self.assertEqual(prepare(path, output), (8, 2))
+                with np.load(output, allow_pickle=False) as actual:
+                    for key in first.files:
+                        np.testing.assert_array_equal(first[key], actual[key])
+                bundle = load_dataset("caltech256", output)
+                self.assertEqual(bundle.input_dims, (48, 324, 256))
+                self.assertEqual(bundle.class_values, (1, 257))
 
 
 if __name__ == "__main__":

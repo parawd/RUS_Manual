@@ -20,6 +20,10 @@ import numpy as np
 _FILENAMES = {
     "animal": ("Animal.mat", "animal.mat"),
     "caltech101": ("Caltech101.mat", "caltech101.mat"),
+    "caltech256": (
+        "Caltech256_fea.mat", "caltech256_fea.mat", "Caltech256.mat", "caltech256.mat",
+        "Caltech256.npz", "caltech256.npz", "Caltech256-images-features.npz",
+    ),
     "scene15": ("Scene15.mat", "scene15.mat", "Scene-15.mat", "15Scene.mat", "scene15_mtv.mat"),
     "cub": ("CUB.mat", "cub.mat", "cub_googlenet_doc2vec_c10.mat"),
     "pie": ("PIE.mat", "pie.mat"),
@@ -35,7 +39,10 @@ _FILENAMES = {
     "mosei": ("mosei.pkl", "MOSEI.pkl"),
 }
 DATASETS = (*_FILENAMES, "har", "mfeat")
-_DATASET_ALIASES = {"espgame": "esp-game", "nuswide": "nus-wide", "mir-flickr": "mirflickr"}
+_DATASET_ALIASES = {
+    "caltech-256": "caltech256", "espgame": "esp-game",
+    "nuswide": "nus-wide", "mir-flickr": "mirflickr",
+}
 _MFEAT_WIDTHS = {"fac": 216, "fou": 76, "kar": 64, "mor": 6, "pix": 240, "zer": 47}
 _MAT_LABELS = ("gt", "y", "gnd", "labels", "label", "truth", "truelabel")
 _SENTIMENT_VIEWS = {
@@ -124,6 +131,8 @@ def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> 
         raise FileNotFoundError(f"在 {root} 中找不到 mfeat 特征文件或 mfeat.tar。")
 
     if path is not None:
+        if name == "caltech256" and (root.is_dir() or root.suffix.lower() in (".zip", ".tar")):
+            raise ValueError("请先用 prepare_caltech256.py 将 Caltech256 原图转换为 NPZ 特征。")
         if not root.is_file():
             raise FileNotFoundError(f"数据文件不存在：{root}")
         return root
@@ -131,6 +140,7 @@ def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> 
     folders = {
         "animal": ("animal", "Animal"),
         "caltech101": ("caltech101", "Caltech101"),
+        "caltech256": ("caltech256", "Caltech256"),
         "scene15": ("scene15", "Scene15", "Scene-15"),
         "cub": ("cub", "CUB", "Cub"),
         "pie": ("pie", "PIE", "Pie"),

@@ -7,6 +7,7 @@
 | `har` | `datasets/HAR/` 或 `datasets/UCI HAR Dataset/`，含 `features.txt` 和官方 `train/`、`test/` 的 `X_*.txt` 与 `y_*.txt` |
 | `mfeat` | `datasets/mfeat/`，含 `mfeat-fac`、`mfeat-fou`、`mfeat-kar`、`mfeat-mor`、`mfeat-pix`、`mfeat-zer`，也可直接读取 `mfeat.tar` |
 | `animal`、`caltech101`、`cub`、`pie`、`scene15` | 对应的 MATLAB 特征文件，例如 `datasets/Animal.mat`。特征可放在 `X` 等 cell 字段或 `X1`、`X2` 等编号字段中，标签可用 `Y`、`gt` 等字段 |
+| `caltech256` | 预提取特征 `datasets/Caltech256_fea.mat`、`Caltech256.mat` 或 `Caltech256.npz`。原始图片可用下方命令生成 `Caltech256-images-features.npz` |
 | `coil20` | `datasets/COIL20.mat`，1,440 个样本，20 类。两个图像视图分别展平为 1,024 维，第三个视图保留原有的 324 维 |
 | `esp-game` | `datasets/ESP-Game.mat`，11,032 个样本，两个视图，7 类 |
 | `mirflickr` | `datasets/MIRFlickr.mat`，`view` 包含三个特征视图，`label` 是 4,053×38 的多标签矩阵 |
@@ -23,6 +24,24 @@ MOSI 和 MOSEI 使用 pickle 中的 `train`、`valid`（或 `val`）及 `test` �
 MIRFlickr 保留每个样本的全部二值标签。没有预设划分时，使用 `--seed` 进行可复现的按样本划分。每个标签独立使用 sigmoid 与二元交叉熵，评估以 0.5 为阈值，报告 Micro-F1、Macro-F1、整组标签完全匹配的准确率及 Hamming loss。联合训练按验证集 Micro-F1 选择检查点，Micro-F1 相同时比较二元交叉熵。
 
 Event8 的目标版本有 1,579 个样本、8 类和三个视图。NUS22 的目标版本有 10,155 个样本、22 类和两个视图，单独放置。WVU 使用多摄像头动作识别的预提取特征。这三个数据集的原始文件尚未入库。MAT 接受 `X` cell 或编号视图和单列标签，NPZ 可用 `labels`、`view_0`、`view_1` 等字段，并可附带 `n_views`。所有视图必须按同一顺序存放样本。原始图片或视频需先转换成与标签对齐的特征。
+
+### Caltech256
+
+预提取版可直接训练。MAT 支持论文特征包使用的 `X` cell 与 `gnd` 类别标签。
+
+```bash
+python train_staged.py --dataset caltech256 --data datasets/Caltech256_fea.mat
+```
+
+如果使用原图，`prepare_caltech256.py` 接受 `Caltech256-images.zip`、官方 `256_ObjectCategories.tar` 或解压目录。需要 Pillow，可用 `python -m pip install pillow` 安装。预处理读取类别目录编号作为标签，从每张图片提取 RGB 颜色直方图、HOG 与 LBP，维度分别为 48、324、256。这是独立的原图实验配置，与论文提供的预提取特征分开记录。生成的 NPZ 可用于两种训练入口，保留原图中的 257 个类别（含背景类）。
+
+```bash
+python prepare_caltech256.py datasets/Caltech256-images.zip
+python data.py --dataset caltech256 --data datasets/Caltech256-images-features.npz
+python train_staged.py --dataset caltech256 --data datasets/Caltech256-images-features.npz --projection-dim 128
+```
+
+预处理默认将特征保存到仓库的 `datasets/Caltech256-images-features.npz`。数据保存在其他目录时，可用 `--output` 指定 NPZ 路径。
 
 ```bash
 python data.py --dataset har
