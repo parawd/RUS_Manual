@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import pickle
 import re
+import tarfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -17,15 +18,18 @@ import numpy as np
 
 
 _FILENAMES = {
+    "animal": ("Animal.mat", "animal.mat"),
     "caltech101": ("Caltech101.mat", "caltech101.mat"),
     "scene15": ("Scene15.mat", "scene15.mat", "Scene-15.mat", "15Scene.mat", "scene15_mtv.mat"),
     "cub": ("CUB.mat", "cub.mat", "cub_googlenet_doc2vec_c10.mat"),
     "pie": ("PIE.mat", "pie.mat"),
     "mosi": ("aligned_50_pooled.pkl", "mosi_aligned_50.pkl", "aligned_50.pkl", "mosi.pkl"),
+    "mosei": ("mosei.pkl", "MOSEI.pkl"),
 }
-DATASETS = tuple(_FILENAMES)
+DATASETS = (*_FILENAMES, "har", "mfeat")
+_MFEAT_WIDTHS = {"fac": 216, "fou": 76, "kar": 64, "mor": 6, "pix": 240, "zer": 47}
 _MAT_LABELS = ("gt", "y", "gnd", "labels", "label", "truth", "truelabel")
-_MOSI_VIEWS = {
+_SENTIMENT_VIEWS = {
     "text": ("text", "language", "linguistic"),
     "vision": ("vision", "visual", "video"),
     "audio": ("audio", "acoustic", "acoustics"),
@@ -92,19 +96,33 @@ class DatasetBundle:
 
 
 def _resolve_path(name: str, path: str | Path | None, data_root: str | Path) -> Path:
-    if path is not None:
-        path = Path(path).expanduser()
-        if not path.is_file():
-            raise FileNotFoundError(f"数据文件不存在：{path}")
-        return path
+    root = Path(data_root if path is None else path).expanduser()
+    if name == "har":
+        candidates = (root, root / "HAR", root / "UCI HAR Dataset")
+        for folder in (*candidates, root / "HAR" / "UCI HAR Dataset"):
+            if (folder / "features.txt").is_file() and (folder / "train").is_dir():
+                return folder
+        raise FileNotFoundError(f"在 {root} 中找不到 HAR 目录（需要 features.txt 和 train/）。")
+    if name == "mfeat" and (path is None or root.is_dir()):
+        for folder in (root, root / "mfeat", root / "mfeat" / "mfeat"):
+            if ((folder / "mfeat.tar").is_file()
+                    or any((folder / f"mfeat-{view}").is_file() for view in _MFEAT_WIDTHS)):
+                return folder
+        raise FileNotFoundError(f"在 {root} 中找不到 mfeat 特征文件或 mfeat.tar。")
 
-    root = Path(data_root).expanduser()
+    if path is not None:
+        if not root.is_file():
+            raise FileNotFoundError(f"数据文件不存在：{root}")
+        return root
+
     folders = {
+        "animal": ("animal", "Animal"),
         "caltech101": ("caltech101", "Caltech101"),
         "scene15": ("scene15", "Scene15", "Scene-15"),
         "cub": ("cub", "CUB", "Cub"),
         "pie": ("pie", "PIE", "Pie"),
         "mosi": ("mosi", "MOSI", "mosi_aligned_50"),
+        "mosei": ("mosei", "MOSEI"),
     }
     for filename in _FILENAMES[name]:
         for folder in (*folders[name], ""):
@@ -263,61 +281,164 @@ def _load_mat(path, modalities, label_key, mat_sample_axis, val_ratio, test_rati
     return splits, names
 
 
-def _pool_mosi(group: dict, key: str) -> tuple[np.ndarray, np.ndarray]:
-    """利用时间步掩码、序列长度或非零帧将 [N,T,D] 汇总为 [N,D]。"""
-    values = _numeric_array(group[key], f"MOSI {key}").astype(np.float32, copy=True)
-    np.nan_to_num(values, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-    if values.ndim == 2:
-        return values, np.ones(len(values), dtype=bool)
-    if values.ndim != 3:
-        raise ValueError(f"MOSI {key} 需要 [N,D] 或 [N,T,D] 特征，得到 {values.shape}。")
+def _load_har(path, modalities, val_ratio, seed):
+    names = _select_views(modalities, ("accelerometer", "gyroscope"))
+    features = np.loadtxt(path / "features.txt", dtype=str, ndmin=2)
+    if features.shape[1] != 2 or not np.array_equal(
+        features[:, 0], np.arange(1, len(features) + 1).astype(str),
+    ):
+        raise ValueError("HAR features.txt 需要逐行列出从 1 开始递增的特征编号和名称。")
 
-    n_samples, n_steps, _ = values.shape
-    if key + "_mask" in group:
-        mask = np.asarray(group[key + "_mask"])
-        if mask.shape != values.shape[:2] or not np.isin(mask, (0, 1)).all():
-            raise ValueError(f"MOSI {key}_mask 应为 [N,T] 的二值掩码。")
-        mask = mask.astype(bool)
-    elif key + "_lengths" in group:
-        lengths = _labels(group[key + "_lengths"], key + "_lengths")
+    feature_names = np.char.lower(features[:, 1])
+    gyro = np.char.find(feature_names, "gyro") >= 0
+    accel = (np.char.find(feature_names, "acc") >= 0) | (np.char.find(feature_names, "gravity") >= 0)
+    masks = {"accelerometer": accel & ~gyro, "gyroscope": gyro}
+    if not (accel | gyro).all() or not all(masks[name].any() for name in names):
+        raise ValueError("无法根据 HAR features.txt 将所有特征划分为加速度计和陀螺仪视图。")
+
+    splits, subjects = {}, {}
+    for split in ("train", "test"):
+        folder = path / split
+        matrix = np.loadtxt(folder / f"X_{split}.txt", dtype=np.float32, ndmin=2)
+        labels = _labels(np.loadtxt(folder / f"y_{split}.txt", dtype=np.int64), f"HAR {split}")
+        if matrix.shape != (len(labels), len(features)):
+            raise ValueError(f"HAR {split} 的特征矩阵尺寸与标签数或 features.txt 不一致。")
+        splits[split] = DataSplit(tuple(matrix[:, masks[name]] for name in names), labels)
+        subject_path = folder / f"subject_{split}.txt"
+        if subject_path.is_file():
+            ids = np.loadtxt(subject_path, dtype=np.int64, ndmin=1)
+            if ids.shape != labels.shape:
+                raise ValueError(f"HAR {subject_path.name} 的参与者编号数量与标签数不一致。")
+            subjects[split] = ids
+
+    train = splits["train"]
+    if "train" not in subjects:
+        # 有些预处理副本只保留 X 和 y，仍保留官方测试集。
+        splits.update(_stratified_split(train, val_ratio, 0.0, seed))
+        return splits, names
+
+    ids = subjects["train"]
+    unique = np.unique(ids)
+    if len(unique) < 2:
+        raise ValueError("HAR 训练集至少需要两名参与者才能按参与者留出验证集。")
+    if "test" in subjects and np.intersect1d(unique, subjects["test"]).size:
+        raise ValueError("HAR 原始训练集与测试集的参与者存在重叠。")
+    count = min(max(1, round(len(unique) * val_ratio)), len(unique) - 1)
+    validation = np.random.default_rng(seed).permutation(unique)[:count]
+    val_idx = np.isin(ids, validation)
+    splits["train"] = train.subset(~val_idx)
+    splits["val"] = train.subset(val_idx)
+    return splits, names
+
+
+def _load_mfeat(path, modalities, val_ratio, test_ratio, seed):
+    requested = None if modalities is None else tuple(
+        name.lower().removeprefix("mfeat-") for name in modalities
+    )
+    names = _select_views(requested, tuple(_MFEAT_WIDTHS))
+    filenames = [f"mfeat-{name}" for name in names]
+    if path.is_dir() and all((path / filename).is_file() for filename in filenames):
+        views = [
+            np.loadtxt(path / filename, dtype=np.float32, ndmin=2) for filename in filenames
+        ]
+    else:
+        archive = path / "mfeat.tar" if path.is_dir() else path
+        views = []
+        with tarfile.open(archive, "r:*") as tar:
+            for filename in filenames:
+                members = [entry for entry in tar.getmembers()
+                           if entry.isfile() and Path(entry.name).name == filename]
+                if len(members) != 1:
+                    raise ValueError(f"{archive} 中应有且仅有一个 {filename} 文件。")
+                with tar.extractfile(members[0]) as stream:
+                    views.append(np.loadtxt(stream, dtype=np.float32, ndmin=2))
+
+    # UCI Multiple Features 的每个视图都按数字 0 到 9 排列，每类 200 行。
+    for name, view in zip(names, views):
+        expected = (2000, _MFEAT_WIDTHS[name])
+        if view.shape != expected:
+            raise ValueError(f"mfeat-{name} 需要 {expected}，得到 {view.shape}。")
+    full = DataSplit(tuple(views), np.repeat(np.arange(10), 200))
+    return _stratified_split(full, val_ratio, test_ratio, seed), names
+
+
+def _pool_sentiment(
+    group: dict, key: str, aliases: Sequence[str], context: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """利用时间步掩码、序列长度或非零帧将 [N,T,D] 汇总为 [N,D]。"""
+    raw = _numeric_array(group[key], context)
+    if raw.ndim == 2:
+        values = raw.astype(np.float32, copy=True)
+        return np.nan_to_num(values, copy=False, posinf=0.0, neginf=0.0), np.ones(len(raw), dtype=bool)
+    if raw.ndim != 3:
+        raise ValueError(f"{context} 需要 [N,D] 或 [N,T,D] 特征，得到 {raw.shape}。")
+
+    n_samples, n_steps, width = raw.shape
+    keys = (key, *aliases)
+    mask_key = next((f"{name}_mask" for name in keys if f"{name}_mask" in group), None)
+    length_key = next((f"{name}_lengths" for name in keys if f"{name}_lengths" in group), None)
+    mask_all = lengths = None
+    if mask_key is not None:
+        mask_all = np.asarray(group[mask_key])
+        if mask_all.shape != raw.shape[:2]:
+            raise ValueError(f"{context} 的 {mask_key} 应为 [N,T] 的二值掩码。")
+    elif length_key is not None:
+        lengths = _labels(group[length_key], length_key)
         if (len(lengths) != n_samples or np.any((lengths < 0) | (lengths > n_steps))
                 or np.any(lengths != np.floor(lengths))):
-            raise ValueError(f"MOSI {key}_lengths 的样本数或长度值有误。")
-        mask = np.arange(n_steps) < lengths[:, None]
-    else:
-        mask = np.any(values != 0, axis=2)
+            raise ValueError(f"{context} 的 {length_key} 样本数或长度值有误。")
 
-    frame_counts = mask.sum(axis=1)
-    values[~mask] = 0.0
-    pooled = values.sum(axis=1, dtype=np.float64) / np.maximum(frame_counts[:, None], 1)
-    return pooled.astype(np.float32), frame_counts > 0
+    # 大型 pickle 仍由 pickle.load 整体读取，聚合时只复制当前样本块。
+    pooled = np.empty((n_samples, width), dtype=np.float32)
+    valid = np.empty(n_samples, dtype=bool)
+    chunk_size = max(1, (2 ** 20) // (n_steps * width))
+    for start in range(0, n_samples, chunk_size):
+        part = slice(start, start + chunk_size)
+        values = raw[part].astype(np.float32, copy=True)
+        np.nan_to_num(values, copy=False, posinf=0.0, neginf=0.0)
+        if mask_all is not None:
+            chunk_mask = mask_all[part]
+            if not np.isin(chunk_mask, (0, 1)).all():
+                raise ValueError(f"{context} 的 {mask_key} 应为二值掩码。")
+            mask = chunk_mask.astype(bool)
+        elif lengths is not None:
+            mask = np.arange(n_steps) < lengths[part, None]
+        else:
+            mask = np.any(values != 0, axis=2)
+        counts = mask.sum(axis=1)
+        values[~mask] = 0
+        pooled[part] = values.sum(axis=1, dtype=np.float64) / np.maximum(counts[:, None], 1)
+        valid[part] = counts > 0
+    return pooled, valid
 
 
-def _load_mosi(path, modalities, task, zero_policy, label_key, sentiment_offset, trust_pickle):
+def _load_sentiment(name, path, modalities, task, zero_policy, label_key, sentiment_offset, trust_pickle):
+    context = name.upper()
     if not trust_pickle:
-        raise ValueError("请确认 MOSI 的 pickle 文件来源可信，再设置 trust_pickle=True。")
+        raise ValueError(f"请确认 {context} 的 pickle 文件来源可信，再设置 trust_pickle=True。")
+    aliases = {alias: view for view, keys in _SENTIMENT_VIEWS.items() for alias in keys}
+    default_views = ("text", "vision") if name == "mosi" else ("text", "vision", "audio")
+    requested = default_views if modalities is None else tuple(
+        aliases.get(view.lower(), view.lower()) for view in modalities
+    )
+    names = _select_views(requested, tuple(_SENTIMENT_VIEWS))
+    label_keys = ((label_key.lower(),) if label_key else
+                  ("regression_labels", "labels", "y", "label", "sentiment"))
     with path.open("rb") as stream:
         data = pickle.load(stream, encoding="latin1")
     if not isinstance(data, dict):
-        raise ValueError("MOSI pickle 需要保存 train、valid/val、test 字典。")
+        raise ValueError(f"{context} pickle 需要保存 train、valid/val、test 字典。")
     data = {key.lower(): value for key, value in data.items()}
-    aliases = {alias: name for name, keys in _MOSI_VIEWS.items() for alias in keys}
-    requested = ("text", "vision") if modalities is None else tuple(
-        aliases.get(name.lower(), name.lower()) for name in modalities
-    )
-    names = _select_views(requested, tuple(_MOSI_VIEWS))
-    label_keys = ((label_key.lower(),) if label_key else
-                  ("regression_labels", "labels", "y", "label", "sentiment"))
     splits = {}
     for split, options in _SPLITS.items():
-        group = data[_field(data, options, f"MOSI {split} 划分")]
+        group = data.pop(_field(data, options, f"{context} {split} 划分"))
         if not isinstance(group, dict):
-            raise ValueError(f"MOSI {split} 需要用字典保存特征和标签。")
+            raise ValueError(f"{context} {split} 需要用字典保存特征和标签。")
         group = {key.lower(): value for key, value in group.items()}
-        label_field = _field(group, label_keys, f"MOSI {split} 标签")
+        label_field = _field(group, label_keys, f"{context} {split} 标签")
         scores = _labels(group[label_field], label_field).astype(np.float64) - sentiment_offset
         if not np.isfinite(scores).all() or np.any(np.abs(scores) > 3.00001):
-            raise ValueError("MOSI 情感分数应在 [-3, 3]，请检查 label_key 和 sentiment_offset。")
+            raise ValueError(f"{context} 情感分数应在 [-3, 3]，请检查 label_key 和 sentiment_offset。")
 
         if task == 2:
             labels = (scores >= 0).astype(np.int64)
@@ -328,13 +449,16 @@ def _load_mosi(path, modalities, task, zero_policy, label_key, sentiment_offset,
 
         views = []
         for name in names:
-            key = _field(group, _MOSI_VIEWS[name], f"MOSI {split} {name}")
-            view, valid = _pool_mosi(group, key)
+            view_context = f"{context} {split} {name}"
+            view_keys = _SENTIMENT_VIEWS[name]
+            key = _field(group, view_keys, view_context)
+            view, valid = _pool_sentiment(group, key, view_keys, view_context)
             if len(view) != len(labels):
-                raise ValueError(f"MOSI {split} 的 {key} 特征数量与标签数量不同。")
+                raise ValueError(f"{view_context} 的特征数量与标签数量不同。")
             keep &= valid
             views.append(view)
         splits[split] = DataSplit(tuple(view[keep] for view in views), labels[keep])
+        del group
     return splits, names
 
 
@@ -391,28 +515,37 @@ def load_dataset(
 
     MAT 默认读取全部视图，可通过 modalities=("view1", "view2") 指定。
     无预设划分时按类别划分，比例按总样本数计算。MAT 已有独立测试集时，
-    缺少的验证集从原训练集划分。MOSI 使用文件已有划分，默认取 text、vision，
-    二分类按分数正负区分并过滤零分样本，可设 zero_policy="nonnegative" 保留。
+    缺少的验证集从原训练集划分。HAR 保留官方测试集，优先按参与者划分验证集。
+    MOSI/MOSEI 使用文件已有划分和预提取特征，二分类默认过滤零分样本，
+    可设 zero_policy="nonnegative" 保留。
     """
     name = name.casefold().removesuffix(".mat")
     if name not in DATASETS:
         raise ValueError(f"未知数据集 {name}，可用数据集为 {DATASETS}。")
     source = _resolve_path(name, path, data_root)
-    if name == "mosi":
+    if name in ("mosi", "mosei"):
         if task not in (2, 7) or zero_policy not in ("drop", "nonnegative"):
-            raise ValueError("MOSI 的 task 应为 2 或 7，zero_policy 应为 drop 或 nonnegative。")
-        splits, names = _load_mosi(
-            source, modalities, task, zero_policy, label_key, sentiment_offset, trust_pickle,
+            raise ValueError("情感分类的 task 应为 2 或 7，zero_policy 应为 drop 或 nonnegative。")
+        splits, names = _load_sentiment(
+            name, source, modalities, task, zero_policy, label_key, sentiment_offset, trust_pickle,
         )
         class_values = np.arange(task)
+    elif name == "har":
+        if not 0 < val_ratio < 1:
+            raise ValueError("HAR 的 val_ratio 必须在 0 和 1 之间。")
+        splits, names = _load_har(source, modalities, val_ratio, seed)
+        class_values = None
     else:
         if not (0 < val_ratio and 0 < test_ratio and val_ratio + test_ratio < 1):
             raise ValueError("val_ratio 和 test_ratio 均应大于零，且两者之和小于 1。")
-        if mat_sample_axis not in ("auto", "rows", "cols"):
-            raise ValueError("mat_sample_axis 应为 auto、rows 或 cols。")
-        splits, names = _load_mat(
-            source, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed,
-        )
+        if name == "mfeat":
+            splits, names = _load_mfeat(source, modalities, val_ratio, test_ratio, seed)
+        else:
+            if mat_sample_axis not in ("auto", "rows", "cols"):
+                raise ValueError("mat_sample_axis 应为 auto、rows 或 cols。")
+            splits, names = _load_mat(
+                source, modalities, label_key, mat_sample_axis, val_ratio, test_ratio, seed,
+            )
         class_values = None
     classes = _prepare(splits, class_values, standardize)
     return DatasetBundle(splits["train"], splits["val"], splits["test"], names, classes, source)
@@ -420,7 +553,7 @@ def load_dataset(
 
 def add_dataset_arguments(parser) -> None:
     parser.add_argument("--dataset", required=True, choices=DATASETS)
-    parser.add_argument("--data", dest="path", type=Path)
+    parser.add_argument("--data", dest="path", type=Path, help="数据文件或 HAR/mfeat 目录")
     parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parent / "datasets")
     parser.add_argument("--modalities", nargs="+")
     parser.add_argument("--seed", type=int, default=42)
@@ -432,14 +565,23 @@ def add_dataset_arguments(parser) -> None:
     parser.add_argument("--task", type=int, choices=(2, 7), default=2)
     parser.add_argument("--zero-policy", choices=("drop", "nonnegative"), default="drop")
     parser.add_argument("--sentiment-offset", type=float, default=0.0)
-    parser.add_argument("--trust-pickle", action="store_true")
+    parser.add_argument("--trust-pickle", action="store_true", help="允许加载来源可信的 MOSI/MOSEI pickle")
+
+
+def load_dataset_from_args(args) -> DatasetBundle:
+    return load_dataset(
+        args.dataset, args.path, data_root=args.data_root, modalities=args.modalities,
+        seed=args.seed, val_ratio=args.val_ratio, test_ratio=args.test_ratio,
+        label_key=args.label_key, mat_sample_axis=args.mat_sample_axis,
+        standardize=args.standardize, task=args.task, zero_policy=args.zero_policy,
+        sentiment_offset=args.sentiment_offset, trust_pickle=args.trust_pickle,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="检查数据读取、划分和特征维度。")
     add_dataset_arguments(parser)
-    options = vars(parser.parse_args())
-    dataset = load_dataset(options.pop("dataset"), **options)
+    dataset = load_dataset_from_args(parser.parse_args())
 
     print(f"文件 {dataset.path}")
     print(f"视图 {dict(zip(dataset.modalities, dataset.input_dims))}，类别数 {dataset.num_classes}")

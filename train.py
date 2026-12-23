@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from residual import fit_residual_head
-from data import DATASETS, load_dataset
+from data import add_dataset_arguments, load_dataset_from_args
 from model import (
     MultiModalRUSClassifier,
     alignment_loss,
@@ -21,13 +21,7 @@ from model import (
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", required=True, choices=DATASETS)
-    parser.add_argument("--data", type=Path)
-    parser.add_argument("--data-root", type=Path, default=Path(__file__).resolve().parent / "datasets")
-    parser.add_argument("--modalities", nargs="+")
-    parser.add_argument("--task", type=int, choices=(2, 7), default=2)
-    parser.add_argument("--zero-policy", choices=("drop", "nonnegative"), default="drop")
-    parser.add_argument("--trust-pickle", action="store_true")
+    add_dataset_arguments(parser.add_argument_group("数据"))
 
     parser.add_argument("--fusion-mode", choices=("decision", "weighted_concat"), default="decision")
     parser.add_argument("--hidden-dims", type=int, nargs="*", default=(1024, 1024))
@@ -40,7 +34,6 @@ def parse_args():
     parser.add_argument("--epochs", type=int, default=40)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--out", type=Path)
@@ -187,11 +180,7 @@ def main():
         if args.device == "auto" else args.device
     )
     torch.manual_seed(args.seed)
-    data = load_dataset(
-        args.dataset, path=args.data, data_root=args.data_root, modalities=args.modalities,
-        task=args.task, zero_policy=args.zero_policy, trust_pickle=args.trust_pickle,
-        seed=args.seed,
-    )
+    data = load_dataset_from_args(args)
     loaders = data.make_dataloaders(args.batch_size, seed=args.seed, num_workers=args.num_workers)
     model_config = {
         "input_dims": data.input_dims,
@@ -257,6 +246,7 @@ def main():
     best["model_state"] = model.state_dict()
     best["residual_head"] = selected
     best["settings"] = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    best["settings"]["data"] = best["settings"].pop("path")
     best["joint_val"] = best["val"]
     best["val"] = average("val")
     print("residual_head=" + selected, "validation_selected", format_metrics(best["val"]))

@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from data import add_dataset_arguments, load_dataset
+from data import add_dataset_arguments, load_dataset_from_args
 from model import StagedRUS
 from residual import residual_coefficients
 from train import ru_regularizers
@@ -168,13 +168,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    dataset = load_dataset(
-        args.dataset, args.path, data_root=args.data_root, modalities=args.modalities,
-        seed=args.seed, val_ratio=args.val_ratio, test_ratio=args.test_ratio,
-        label_key=args.label_key, mat_sample_axis=args.mat_sample_axis,
-        standardize=args.standardize, task=args.task, zero_policy=args.zero_policy,
-        sentiment_offset=args.sentiment_offset, trust_pickle=args.trust_pickle,
-    )
+    dataset = load_dataset_from_args(args)
     torch.manual_seed(args.seed)
     device_name = args.device
     if device_name == "auto":
